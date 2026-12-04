@@ -40,25 +40,15 @@ def _build(heads, blocks):
 
     @T.macro
     def consume_tile(job, slot, Y, eps, io, c, s, out,
-                     value, square, rms, inv, correction, scale, weights, c_heads, s_heads, rotated, val):
+                     value, square, rms, inv, ones, scale, weights, c_heads, s_heads, rotated, val):
         T.wait_flag("mte2", "v", slot)
         T.tile.cast(value, io, "CAST_NONE", 128 * h)
         T.tile.mul(square, value, value)
         T.reduce_sum(square, rms, dim=-1)
         T.tile.mul(rms, rms, 1.0 / 64.0)
         T.tile.add(rms, rms, eps)
-        # A3 vector Rsqrt is an estimate. Refine in FP32 before
-        # broadcasting, while preserving both independent RMS domains.
-        T.tile.rsqrt(inv, rms)
-        # For overflowed sum-of-squares Rsqrt(+inf) is zero.
-        # A finite multiplicand avoids inf*0 in the refinement.
-        T.tile.min(rms, rms, 3.4028234663852886e38)
-        for refinement in T.unroll(2):
-            T.tile.mul(correction, rms, inv)
-            T.tile.mul(correction, correction, inv)
-            T.tile.mul(correction, correction, -0.5)
-            T.tile.add(correction, correction, 1.5)
-            T.tile.mul(inv, inv, correction)
+        T.tile.sqrt(rms, rms)
+        T.tile.div(inv, ones, rms)
         T.tile.broadcast(scale, inv)
         T.tile.mul(value, value, scale)
         # Both UB tensors have 128*h contiguous elements in head-major order.
@@ -112,7 +102,7 @@ def _build(heads, blocks):
                 square = T.alloc_shared((2 * h, 64), "float32")
                 rms = T.alloc_shared((2 * h,), "float32")
                 inv = T.alloc_shared((2 * h,), "float32")
-                correction = T.alloc_shared((2 * h,), "float32")
+                ones = T.alloc_shared((2 * h,), "float32")
                 scale = T.alloc_shared((2 * h, 64), "float32")
                 weight = T.alloc_shared((1, 128), "float32")
                 weights = T.alloc_shared((h, 128), "float32")
@@ -131,6 +121,7 @@ def _build(heads, blocks):
                 T.set_flag("mte2", "v", 0)
                 T.wait_flag("mte2", "v", 0)
                 T.tile.broadcast(weights, weight)
+                T.tile.fill(ones, 1.0)
                 # Event IDs 1 and 2 belong to the ping and pong slots.
                 # V frees X/cos/sin after their last read. MTE3 frees the output
                 # separately, so an old store cannot block an unrelated input.
@@ -147,12 +138,12 @@ def _build(heads, blocks):
                         load_tile(second, 2, X, Cos, Sin, length, batch_pitch, token_pitch, io_b, c_b, s_b)
                     if first < jobs:
                         consume_tile(first, 1, Y, eps, io_a, c_a, s_a, out_a,
-                                     value, square, rms, inv, correction, scale, weights, c_heads, s_heads, rotated, val)
+                                     value, square, rms, inv, ones, scale, weights, c_heads, s_heads, rotated, val)
                     if following < jobs:
                         load_tile(following, 1, X, Cos, Sin, length, batch_pitch, token_pitch, io_a, c_a, s_a)
                     if second < jobs:
                         consume_tile(second, 2, Y, eps, io_b, c_b, s_b, out_b,
-                                     value, square, rms, inv, correction, scale, weights, c_heads, s_heads, rotated, val)
+                                     value, square, rms, inv, ones, scale, weights, c_heads, s_heads, rotated, val)
                 for slot in T.unroll(2):
                     T.wait_flag("v", "mte2", slot + 1)
                     T.wait_flag("mte3", "v", slot + 1)
